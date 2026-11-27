@@ -45,9 +45,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout NumDrumsProcessor::createLay
         {
             const String barName = keyLabel + " Bar " + String (bar + 1);
 
-            // bars 1-2 start on, bars 3-4 start off
+            // all 4 bars start on
             layout.add (std::make_unique<AudioParameterBool> (
-                ParameterID { barOnId (key, bar), 1 }, barName + " On", bar < 2, boolAttrs));
+                ParameterID { barOnId (key, bar), 1 }, barName + " On", true, boolAttrs));
 
             layout.add (std::make_unique<AudioParameterChoice> (
                 ParameterID { barSubId (key, bar), 1 }, barName + " Subdivision", subdivisions, 3, choiceAttrs)); // index 3 = "4"
@@ -57,7 +57,7 @@ juce::AudioProcessorValueTreeState::ParameterLayout NumDrumsProcessor::createLay
                 const String stepName = barName + " Note " + String (step + 1);
 
                 layout.add (std::make_unique<AudioParameterBool> (
-                    ParameterID { stepOnId (key, bar, step), 1 }, stepName + " On", true, boolAttrs));
+                    ParameterID { stepOnId (key, bar, step), 1 }, stepName + " On", step == 0, boolAttrs));
 
                 layout.add (std::make_unique<AudioParameterInt> (
                     ParameterID { stepVelId (key, bar, step), 1 }, stepName + " Velocity", 1, 127, 100, intAttrs));
