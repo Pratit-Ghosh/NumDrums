@@ -27,7 +27,8 @@ juce_add_plugin(NumDrums
 # All key artwork (filmstrips) baked into the plugin. Replace the PNGs in Assets/ with your own.
 #   key_*.png     : pattern-editor keys, 4 frames (unused / note off / note on / running light)
 #   numkey_*.png  : main-panel numpad keys, 2 frames (up / pressed)
-#   bg_main.png / bg_pattern.png : window backgrounds (see Source/Skin.h)
+#   btn_presets.png / btn_edit.png : Presets and Edit buttons, 3 frames (off / on / mouse-down)
+#   bg_main.png / bg_pattern.png   : window backgrounds (see Source/Skin.h)
 juce_add_binary_data(NumDrumsAssets SOURCES
     Assets/key_red.png
     Assets/key_orange.png
@@ -44,6 +45,8 @@ juce_add_binary_data(NumDrumsAssets SOURCES
     Assets/numkey_8.png
     Assets/numkey_9.png
     Assets/numkey_period.png
+    Assets/btn_presets.png
+    Assets/btn_edit.png
     Assets/bg_main.png
     Assets/bg_pattern.png)
 

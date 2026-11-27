@@ -23,7 +23,8 @@ inline void drawFilmstripFrame (juce::Graphics& g, const juce::Image& strip, int
 // Pressed by the mouse OR by the computer keyboard (the editor calls setKeyboardHeld).
 // In Edit mode a click does not play the key; it asks the editor to open the key's panel.
 //==============================================================================
-class NumKey : public juce::Component
+class NumKey : public juce::Component,
+               private juce::Timer
 {
 public:
     std::function<void (bool)> onPressChanged;   // fires when the key goes down / up (mouse or keyboard)
@@ -34,14 +35,6 @@ public:
         filmstrip = strip;
         frames = juce::jmax (1, numFrames);
         repaint();
-    }
-
-    // width / height of one frame, so the editor can lay the key out without stretching it
-    float getAspect() const
-    {
-        if (! filmstrip.isValid())
-            return 1.0f;
-        return (float) filmstrip.getWidth() / ((float) filmstrip.getHeight() / (float) frames);
     }
 
     void setEditMode (bool shouldEdit)
@@ -60,11 +53,11 @@ public:
 
         if (filmstrip.isValid())
         {
-            drawFilmstripFrame (g, filmstrip, frames, pressed ? 1 : 0, bounds);
+            drawFilmstripFrame (g, filmstrip, frames, visualPressed ? 1 : 0, bounds);
         }
         else
         {
-            g.setColour (pressed ? juce::Colour (0xff2a2a2a) : juce::Colour (0xff3c3c3c));
+            g.setColour (visualPressed ? juce::Colour (0xff2a2a2a) : juce::Colour (0xff3c3c3c));
             g.fillRoundedRectangle (bounds.reduced (3.0f), 10.0f);
         }
 
@@ -104,6 +97,10 @@ public:
     void mouseExit  (const juce::MouseEvent&) override { hover = false; if (editMode) repaint(); }
 
 private:
+    // The note itself starts and stops instantly. Only the DRAWN "pressed" frame is kept on screen
+    // for at least minVisibleMs, so a quick tap is still visible (a 1-frame flash is easy to miss).
+    static constexpr juce::uint32 minVisibleMs = 70;
+
     void update()
     {
         const bool now = mouseHeld || keyboardHeld;
@@ -111,62 +108,90 @@ private:
             return;
 
         pressed = now;
-        repaint();
+
+        if (pressed)
+        {
+            stopTimer();
+            visualPressed = true;
+            pressedAt = juce::Time::getMillisecondCounter();
+            repaint();
+        }
+        else
+        {
+            const auto heldFor = juce::Time::getMillisecondCounter() - pressedAt;
+
+            if (heldFor >= minVisibleMs)
+            {
+                visualPressed = false;
+                repaint();
+            }
+            else
+            {
+                startTimer ((int) (minVisibleMs - heldFor));
+            }
+        }
 
         if (onPressChanged)
             onPressChanged (pressed);
     }
 
+    void timerCallback() override
+    {
+        stopTimer();
+
+        if (! pressed)
+        {
+            visualPressed = false;
+            repaint();
+        }
+    }
+
     juce::Image filmstrip;
     int  frames = 2;
-    bool mouseHeld = false, keyboardHeld = false, pressed = false;
+    bool mouseHeld = false, keyboardHeld = false, pressed = false, visualPressed = false;
     bool editMode = false, hover = false;
+    juce::uint32 pressedAt = 0;
 };
 
 //==============================================================================
-// "Presets" / "Edit" style button: dark plate, LED on the left, small grey text.
+// Presets / Edit button. Filmstrip frames, top to bottom: 0 = off, 1 = on, 2 = mouse-down.
+// The label and LED are part of the artwork.
 //==============================================================================
-class LedButton : public juce::Button
+class FilmstripButton : public juce::Button
 {
 public:
-    explicit LedButton (const juce::String& label) : juce::Button (label)
+    explicit FilmstripButton (const juce::String& name) : juce::Button (name)
     {
         setClickingTogglesState (true);
     }
 
-    void paintButton (juce::Graphics& g, bool isOver, bool isDown) override
+    void setFilmstrip (const juce::Image& strip, int numFrames = 3)
     {
-        const bool enabled = isEnabled();
-        const bool on      = getToggleState();
-        const float alpha  = enabled ? 1.0f : 0.4f;
-
-        auto r = getLocalBounds().toFloat().reduced (1.0f);
-
-        g.setColour (juce::Colour (isDown ? 0xff222527 : 0xff2b2e31).withAlpha (alpha));
-        g.fillRoundedRectangle (r, 3.0f);
-        g.setColour (juce::Colour (isOver && enabled ? 0xff7a7f84 : 0xff55595d).withAlpha (alpha));
-        g.drawRoundedRectangle (r, 3.0f, 1.0f);
-
-        // LED
-        const float d = 12.0f;
-        const juce::Point<float> c (r.getX() + 16.0f, r.getCentreY());
-        g.setColour (juce::Colour (0xff111213));
-        g.fillEllipse (juce::Rectangle<float> (d + 4.0f, d + 4.0f).withCentre (c));
-
-        if (on && enabled)
-        {
-            g.setGradientFill (juce::ColourGradient (juce::Colour (0xffff2a1a).withAlpha (0.5f), c.x, c.y,
-                                                     juce::Colour (0xffff2a1a).withAlpha (0.0f), c.x + 14.0f, c.y, true));
-            g.fillEllipse (juce::Rectangle<float> (28.0f, 28.0f).withCentre (c));
-        }
-
-        g.setColour (on ? juce::Colour (0xffff2a1a) : juce::Colour (0xff3a1a1c));
-        g.fillEllipse (juce::Rectangle<float> (d, d).withCentre (c));
-
-        g.setColour (juce::Colour (0xffc8cdd1).withAlpha (alpha));
-        g.setFont (juce::Font (juce::FontOptions (14.0f)));
-        g.drawText (getButtonText(), getLocalBounds().withTrimmedLeft (32), juce::Justification::centredLeft);
+        filmstrip = strip;
+        frames = juce::jmax (1, numFrames);
+        repaint();
     }
+
+    void paintButton (juce::Graphics& g, bool, bool isDown) override
+    {
+        const int frame = isDown ? 2 : (getToggleState() ? 1 : 0);
+
+        if (filmstrip.isValid())
+        {
+            drawFilmstripFrame (g, filmstrip, frames, frame, getLocalBounds().toFloat());
+        }
+        else
+        {
+            g.setColour (getToggleState() ? juce::Colours::darkred : juce::Colours::darkgrey);
+            g.fillRoundedRectangle (getLocalBounds().toFloat().reduced (1.0f), 4.0f);
+            g.setColour (juce::Colours::white);
+            g.drawText (getButtonText(), getLocalBounds(), juce::Justification::centred);
+        }
+    }
+
+private:
+    juce::Image filmstrip;
+    int frames = 3;
 };
 
 //==============================================================================
@@ -390,9 +415,44 @@ private:
 };
 
 //==============================================================================
-// Main window: the numpad, Presets + Edit buttons, the vertical "NUMDRUMS" title.
-// Keyboard: digits 0-9 and "." (matched by the typed character, like the HISE version)
-// press the keys; releasing the physical key releases the note.
+// Compact dropdown style for the note / octave boxes under the keys: thin border, small arrow,
+// and as much room as possible for the text (the default style wastes it on a big arrow zone).
+//==============================================================================
+class CompactComboLookAndFeel : public juce::LookAndFeel_V4
+{
+public:
+    void drawComboBox (juce::Graphics& g, int width, int height, bool, int, int, int, int,
+                       juce::ComboBox& box) override
+    {
+        auto r = juce::Rectangle<float> (0.0f, 0.0f, (float) width, (float) height).reduced (0.5f);
+        g.setColour (box.findColour (juce::ComboBox::backgroundColourId));
+        g.fillRoundedRectangle (r, 3.0f);
+        g.setColour (box.findColour (juce::ComboBox::outlineColourId));
+        g.drawRoundedRectangle (r, 3.0f, 1.0f);
+
+        const float ax = (float) width - 9.0f, ay = (float) height * 0.5f;
+        juce::Path arrow;
+        arrow.addTriangle (ax - 3.5f, ay - 2.0f, ax + 3.5f, ay - 2.0f, ax, ay + 2.5f);
+        g.setColour (box.findColour (juce::ComboBox::arrowColourId));
+        g.fillPath (arrow);
+    }
+
+    juce::Font getComboBoxFont (juce::ComboBox& box) override
+    {
+        return juce::Font (juce::FontOptions (juce::jmin (14.0f, (float) box.getHeight() * 0.62f)));
+    }
+
+    void positionComboBoxText (juce::ComboBox& box, juce::Label& label) override
+    {
+        label.setBounds (4, 1, box.getWidth() - 16, box.getHeight() - 2);
+        label.setFont (getComboBoxFont (box));
+    }
+};
+
+//==============================================================================
+// Main window: the numpad keys, Presets + Edit buttons.
+// Keyboard: digits 0-9 and "." (matched by the typed character, like the HISE version, from either
+// the top row or the numpad) press the keys; releasing the physical key releases the note.
 //==============================================================================
 class NumDrumsEditor : public juce::AudioProcessorEditor,
                        private juce::Timer
@@ -411,24 +471,38 @@ public:
 private:
     void timerCallback() override;
     void setEditMode (bool shouldEdit);
-    void releaseKeysThatCameUp();
+    void releaseKeysThatCameUp (bool fromKeyUpEvent);
+    void showDebug (const juce::String& lastEvent);
 
     using ComboAtt = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
 
     NumDrumsProcessor& proc;
 
+    CompactComboLookAndFeel comboLook;                      // declared before the boxes that use it
     NumKey keys[NumDrumsProcessor::numKeys];
     juce::ComboBox noteBox[NumDrumsProcessor::numKeys];
     juce::ComboBox octBox[NumDrumsProcessor::numKeys];
-    LedButton presetsButton { "Presets" };
-    LedButton editButton    { "Edit" };
+    FilmstripButton presetsButton { "Presets" };
+    FilmstripButton editButton    { "Edit" };
     juce::Image backgroundImage;                            // Assets/bg_main.png
     PresetPanel presetPanel;                                // covers the key grid when the Presets button is on
     PatternPanel panel;                                     // covers the whole window when open
 
-    int keyboardCode[NumDrumsProcessor::numKeys] {};        // physical key currently holding each numkey (0 = none)
+    // how each numpad key is currently held on the computer keyboard
+    struct KeyboardState
+    {
+        bool held = false;
+        bool pollTrusted = false;           // true if the OS confirmed the key was physically down when it was pressed
+        juce::uint32 lastEventMs = 0;       // last key-press event, including OS key-repeat
+    };
+    KeyboardState kb[NumDrumsProcessor::numKeys];
+
     bool focusRequested = false;
-    juce::Rectangle<int> titleBounds;
+
+    // counters for the test-build key log (Skin::showKeyDebug)
+    int dbgDown = 0, dbgRepeat = 0, dbgKeyUpEvents = 0, dbgRelPoll = 0, dbgRelEvent = 0, dbgRelTimeout = 0;
+    int dbgNoteOn = 0, dbgNoteOff = 0;
+    juce::String debugText;
 
     // Attachments are declared LAST so they are destroyed FIRST
     std::unique_ptr<ComboAtt> noteAtt[NumDrumsProcessor::numKeys];

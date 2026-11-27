@@ -62,16 +62,30 @@ namespace
         return -1;
     }
 
-    // largest rectangle with the given width/height ratio that fits inside r, centred
-    juce::Rectangle<int> fitAspect (juce::Rectangle<int> r, float aspect)
+    juce::Image loadButtonStrip (bool presets)
     {
-        float w = (float) r.getWidth(), h = (float) r.getHeight();
-
-        if (w / h > aspect) w = h * aspect;
-        else                h = w / aspect;
-
-        return juce::Rectangle<float> (w, h).withCentre (r.toFloat().getCentre()).toNearestInt();
+        return presets ? juce::ImageFileFormat::loadFrom (BinaryData::btn_presets_png, BinaryData::btn_presets_pngSize)
+                       : juce::ImageFileFormat::loadFrom (BinaryData::btn_edit_png,    BinaryData::btn_edit_pngSize);
     }
+
+    // Is the computer key for numpad key idx physically down right now? Checks BOTH the top-row key and
+    // the numpad key, so it doesn't matter which one was pressed or how the OS reports its key code.
+    bool isNumKeyPhysicallyDown (int idx)
+    {
+        static const int numpadCodes[NumDrumsProcessor::numKeys] =
+        {
+            juce::KeyPress::numberPad0, juce::KeyPress::numberPad1, juce::KeyPress::numberPad2,
+            juce::KeyPress::numberPad3, juce::KeyPress::numberPad4, juce::KeyPress::numberPad5,
+            juce::KeyPress::numberPad6, juce::KeyPress::numberPad7, juce::KeyPress::numberPad8,
+            juce::KeyPress::numberPad9, juce::KeyPress::numberPadDecimalPoint
+        };
+
+        const int topRow = (idx == 10) ? (int) '.' : (int) '0' + idx;
+        return juce::KeyPress::isKeyCurrentlyDown (topRow) || juce::KeyPress::isKeyCurrentlyDown (numpadCodes[idx]);
+    }
+
+    // If the OS never confirmed the key was down (so we can't poll it), release after this long with no key-repeat
+    constexpr juce::uint32 fallbackReleaseMs = 700;
 
     // window background: the skin image stretched to fill (falls back to a plain gradient)
     void paintBackground (juce::Graphics& g, const juce::Image& image, juce::Rectangle<int> bounds)
@@ -548,8 +562,9 @@ NumDrumsEditor::NumDrumsEditor (NumDrumsProcessor& p)
     for (int o = -2; o <= 8; ++o)
         octaves.add (juce::String (o));
 
-    auto styleBox = [] (juce::ComboBox& box)
+    auto styleBox = [this] (juce::ComboBox& box)
     {
+        box.setLookAndFeel (&comboLook);
         box.setWantsKeyboardFocus (false);      // so the numpad keys keep reaching the editor
         box.setColour (juce::ComboBox::backgroundColourId, juce::Colour (0xff1b2024));
         box.setColour (juce::ComboBox::textColourId,       juce::Colour (0xffd5d9dc));
@@ -560,8 +575,13 @@ NumDrumsEditor::NumDrumsEditor (NumDrumsProcessor& p)
     for (int key = 0; key < NumDrumsProcessor::numKeys; ++key)
     {
         keys[key].setFilmstrip (loadNumKeyStrip (key), 2);
-        keys[key].onPressChanged = [this, key] (bool down) { proc.keyEvent (key, down); };
-        keys[key].onEditClick    = [this, key]             { panel.showKey (key); };
+        keys[key].onPressChanged = [this, key] (bool down)
+        {
+            proc.keyEvent (key, down);
+            ++(down ? dbgNoteOn : dbgNoteOff);
+            showDebug ((down ? "note-on " : "note-off ") + NumDrumsProcessor::keyName (key));
+        };
+        keys[key].onEditClick = [this, key] { panel.showKey (key); };
         addAndMakeVisible (keys[key]);
 
         noteBox[key].addItemList (notes, 1);            // item IDs 1..12
@@ -575,6 +595,7 @@ NumDrumsEditor::NumDrumsEditor (NumDrumsProcessor& p)
         octAtt[key]  = std::make_unique<ComboAtt> (proc.apvts, NumDrumsProcessor::keyOctId (key),  octBox[key]);
     }
 
+    presetsButton.setFilmstrip (loadButtonStrip (true), 3);
     presetsButton.onClick = [this]
     {
         const bool show = presetsButton.getToggleState();
@@ -588,6 +609,7 @@ NumDrumsEditor::NumDrumsEditor (NumDrumsProcessor& p)
     };
     addAndMakeVisible (presetsButton);
 
+    editButton.setFilmstrip (loadButtonStrip (false), 3);
     editButton.onClick = [this] { setEditMode (editButton.getToggleState()); };
     addAndMakeVisible (editButton);
 
@@ -598,16 +620,23 @@ NumDrumsEditor::NumDrumsEditor (NumDrumsProcessor& p)
     addMouseListener (this, true);          // also hear mouse clicks on the child components
 
     setResizable (true, true);
-    setResizeLimits (620, 506, 1520, 1241);
+    setResizeLimits (620, 534, 1440, 1240);
     getConstrainer()->setFixedAspectRatio ((double) Skin::defaultWidth / (double) Skin::defaultHeight);   // keeps skins undistorted
     setSize (Skin::defaultWidth, Skin::defaultHeight);
 
     startTimerHz (60);                      // polls for released numpad keys
+    showDebug ("ready");
 }
 
 NumDrumsEditor::~NumDrumsEditor()
 {
     stopTimer();
+
+    for (int key = 0; key < NumDrumsProcessor::numKeys; ++key)
+    {
+        noteBox[key].setLookAndFeel (nullptr);
+        octBox[key].setLookAndFeel (nullptr);
+    }
 
     // never leave a note hanging if the window is closed while a key is down
     for (int key = 0; key < NumDrumsProcessor::numKeys; ++key)
@@ -631,6 +660,15 @@ void NumDrumsEditor::mouseDown (const juce::MouseEvent& e)
 }
 
 //==============================================================================
+// Computer keyboard.
+//
+// Press:   keyPressed. The OS repeats it while the key is held; repeats are only noted, never re-trigger.
+// Release: we ask the OS whether the physical key (top-row OR numpad version) is still down, both when a
+//          key-up arrives (keyStateChanged) and 60x a second. If the OS couldn't confirm the key was down
+//          at press time, we fall back to key-up events and a timeout instead.
+//
+// keyStateChanged returns true for our keys so JUCE does NOT forward the raw key to the host
+// (otherwise Studio One would also run its own numpad shortcuts and could echo the keys back).
 bool NumDrumsEditor::keyPressed (const juce::KeyPress& key)
 {
     const auto mods = key.getModifiers();
@@ -641,37 +679,85 @@ bool NumDrumsEditor::keyPressed (const juce::KeyPress& key)
     if (idx < 0)
         return false;
 
-    if (keyboardCode[idx] == 0)             // OS key-repeat sends keyPressed again while held: ignore those
+    const auto now = juce::Time::getMillisecondCounter();
+    auto& k = kb[idx];
+
+    if (! k.held)
     {
-        keyboardCode[idx] = key.getKeyCode();
+        k.held = true;
+        k.pollTrusted = isNumKeyPhysicallyDown (idx);
+        k.lastEventMs = now;
+        ++dbgDown;
         keys[idx].setKeyboardHeld (true);
+        showDebug ("DOWN " + NumDrumsProcessor::keyName (idx) + "  code=0x" + juce::String::toHexString (key.getKeyCode())
+                   + "  os-confirms=" + (k.pollTrusted ? "yes" : "NO"));
+    }
+    else
+    {
+        k.lastEventMs = now;                // OS key-repeat
+        ++dbgRepeat;
     }
 
     return true;
 }
 
-bool NumDrumsEditor::keyStateChanged (bool)
+bool NumDrumsEditor::keyStateChanged (bool isKeyDown)
 {
-    releaseKeysThatCameUp();
-    return false;
+    bool ours = false;
+    for (int idx = 0; idx < NumDrumsProcessor::numKeys; ++idx)
+        if (kb[idx].held || isNumKeyPhysicallyDown (idx))
+            ours = true;
+
+    if (! isKeyDown)
+        ++dbgKeyUpEvents;
+
+    releaseKeysThatCameUp (! isKeyDown);
+    return ours;
 }
 
-void NumDrumsEditor::releaseKeysThatCameUp()
+void NumDrumsEditor::releaseKeysThatCameUp (bool fromKeyUpEvent)
 {
+    const auto now = juce::Time::getMillisecondCounter();
+
     for (int idx = 0; idx < NumDrumsProcessor::numKeys; ++idx)
     {
-        if (keyboardCode[idx] != 0 && ! juce::KeyPress::isKeyCurrentlyDown (keyboardCode[idx]))
+        auto& k = kb[idx];
+        if (! k.held)
+            continue;
+
+        const char* why = nullptr;
+
+        if (k.pollTrusted)
         {
-            keyboardCode[idx] = 0;
+            if (! isNumKeyPhysicallyDown (idx))
+            {
+                why = "os";
+                ++dbgRelPoll;
+            }
+        }
+        else if (fromKeyUpEvent)
+        {
+            why = "key-up event";
+            ++dbgRelEvent;
+        }
+        else if (now - k.lastEventMs > fallbackReleaseMs)
+        {
+            why = "timeout";
+            ++dbgRelTimeout;
+        }
+
+        if (why != nullptr)
+        {
+            k.held = false;
             keys[idx].setKeyboardHeld (false);
+            showDebug ("UP " + NumDrumsProcessor::keyName (idx) + "  (" + why + ")");
         }
     }
 }
 
 void NumDrumsEditor::timerCallback()
 {
-    // Some hosts don't forward key-up events, so also ask the OS whether each key is still down.
-    releaseKeysThatCameUp();
+    releaseKeysThatCameUp (false);
 
     if (! focusRequested && isShowing())    // like keyPanel.grabFocus() in the HISE onInit
     {
@@ -680,85 +766,73 @@ void NumDrumsEditor::timerCallback()
     }
 }
 
+void NumDrumsEditor::showDebug (const juce::String& lastEvent)
+{
+    if (! Skin::showKeyDebug)
+        return;
+
+    debugText = "last: " + lastEvent
+              + "   |   key-downs " + juce::String (dbgDown) + "  repeats " + juce::String (dbgRepeat)
+              + "  key-up events " + juce::String (dbgKeyUpEvents)
+              + "   |   released by: os " + juce::String (dbgRelPoll) + " / event " + juce::String (dbgRelEvent)
+              + " / timeout " + juce::String (dbgRelTimeout)
+              + "   |   note-on " + juce::String (dbgNoteOn) + "  note-off " + juce::String (dbgNoteOff);
+    repaint();
+}
+
 //==============================================================================
 void NumDrumsEditor::paint (juce::Graphics& g)
 {
     paintBackground (g, backgroundImage, getLocalBounds());
 
-    // vertical plugin name on the right
-    auto strip = titleBounds.toFloat();
-    if (strip.isEmpty())
-        return;
-
-    // 4-colour stripe down the strip's left edge
-    if (Skin::drawTitleStripe)
+    if (Skin::showKeyDebug)
     {
-        const float segH = strip.getHeight() / 4.0f;
-        for (int i = 0; i < 4; ++i)
-        {
-            g.setColour (palette[i]);
-            g.fillRect (strip.getX(), strip.getY() + i * segH, 3.0f, segH);
-        }
+        const float s = (float) getWidth() / (float) Skin::defaultWidth;
+        g.setColour (juce::Colour (0xffb0b6bb));
+        g.setFont (juce::Font (juce::FontOptions (11.5f * s)));
+        g.drawText (debugText, juce::Rectangle<float> (14.0f * s, (float) (Skin::defaultHeight - 26) * s,
+                                                       (float) (Skin::defaultWidth - 28) * s, 20.0f * s),
+                    juce::Justification::centredLeft, true);
     }
-
-    if (! Skin::drawTitle)
-        return;
-
-    juce::Graphics::ScopedSaveState ss (g);
-    g.addTransform (juce::AffineTransform::rotation (-juce::MathConstants<float>::halfPi,
-                                                     strip.getCentreX(), strip.getCentreY()));
-
-    const float size = juce::jmin (strip.getWidth() * 0.45f, strip.getHeight() / 8.5f);
-    g.setColour (juce::Colour (0xffd5d9dc));
-    g.setFont (juce::Font (juce::FontOptions (size, juce::Font::bold)).withExtraKerningFactor (0.10f));
-
-    // after the rotation the text runs along the strip's height
-    g.drawText ("NUMDRUMS",
-                juce::Rectangle<float> (strip.getHeight(), strip.getWidth()).withCentre (strip.getCentre()),
-                juce::Justification::centred, false);
 }
 
 void NumDrumsEditor::resized()
 {
     panel.setBounds (getLocalBounds());
 
-    auto area = getLocalBounds().reduced (14);
-
-    auto header = area.removeFromTop (34);
-    presetsButton.setBounds (header.removeFromLeft (120));
-    header.removeFromLeft (8);
-    editButton.setBounds (header.removeFromLeft (120));
-
-    area.removeFromTop (6);
-    titleBounds = area.removeFromRight (juce::roundToInt ((float) area.getWidth() * 0.24f));
-    presetPanel.setBounds (area);
-
-    // 4 rows x 3 columns, same arrangement as a numpad; the "0" key is two columns wide
-    const int cellW = area.getWidth() / 3;
-    const int cellH = area.getHeight() / 4;
-
-    struct Slot { int key, row, col, span; };
-    static const Slot slots[] =
+    // everything below is laid out in design pixels (see Skin.h) and scaled with the window
+    const float s = (float) getWidth() / (float) Skin::defaultWidth;
+    auto scaled = [s] (int x, int y, int w, int h)
     {
-        { 7, 0, 0, 1 }, { 8, 0, 1, 1 }, { 9, 0, 2, 1 },
-        { 4, 1, 0, 1 }, { 5, 1, 1, 1 }, { 6, 1, 2, 1 },
-        { 1, 2, 0, 1 }, { 2, 2, 1, 1 }, { 3, 2, 2, 1 },
-        { 0, 3, 0, 2 },                 { 10, 3, 2, 1 }
+        return juce::Rectangle<float> ((float) x * s, (float) y * s, (float) w * s, (float) h * s).toNearestInt();
     };
 
-    for (const auto& s : slots)
+    presetsButton.setBounds (scaled (Skin::buttonX, Skin::buttonY, Skin::buttonW, Skin::buttonH));
+    editButton.setBounds (scaled (Skin::buttonX + Skin::buttonW + Skin::buttonGap, Skin::buttonY,
+                                  Skin::buttonW, Skin::buttonH));
+    presetPanel.setBounds (scaled (Skin::presetX, Skin::presetY, Skin::presetW, Skin::presetH));
+
+    // numpad arrangement; the "0" key is wide
+    struct Slot { int key, row, col; };
+    static const Slot slots[] =
     {
-        juce::Rectangle<int> cell (area.getX() + s.col * cellW, area.getY() + s.row * cellH, cellW * s.span, cellH);
+        { 7, 0, 0 }, { 8, 0, 1 }, { 9, 0, 2 },
+        { 4, 1, 0 }, { 5, 1, 1 }, { 6, 1, 2 },
+        { 1, 2, 0 }, { 2, 2, 1 }, { 3, 2, 2 },
+        { 0, 3, 0 },              { 10, 3, 2 }
+    };
 
-        cell.removeFromBottom (28);                         // room for the note + octave dropdowns
-        const auto keyRect = fitAspect (cell.reduced (8, 4), keys[s.key].getAspect());
-        keys[s.key].setBounds (keyRect);
+    for (const auto& slot : slots)
+    {
+        const int x = Skin::gridX + slot.col * Skin::pitchX;
+        const int y = Skin::gridY + slot.row * Skin::pitchY;
+        const int w = (slot.key == 0) ? Skin::wideKeyW : Skin::keyW;
 
-        auto combos = juce::Rectangle<int> (keyRect.getX(), keyRect.getBottom() + 4, keyRect.getWidth(), 22);
-        noteBox[s.key].setBounds (combos.removeFromLeft (juce::roundToInt ((float) combos.getWidth() * 0.55f)));
-        combos.removeFromLeft (3);
-        octBox[s.key].setBounds (combos);
+        keys[slot.key].setBounds (scaled (x, y, w, Skin::keyH));
+
+        auto combos = scaled (x, y + Skin::keyH + Skin::comboGap, w, Skin::comboH);
+        noteBox[slot.key].setBounds (combos.removeFromLeft (juce::roundToInt ((float) combos.getWidth() * 0.5f)));
+        combos.removeFromLeft (juce::roundToInt (3.0f * s));
+        octBox[slot.key].setBounds (combos);
     }
-
-    repaint();
 }
