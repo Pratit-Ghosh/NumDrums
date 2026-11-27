@@ -49,5 +49,5 @@ namespace Skin
     constexpr bool drawPatternRows   = true;   // dark rounded plate behind each bar row
 
     // ---- TEST BUILD ONLY: shows a one-line key log at the bottom of the numpad window ----
-    constexpr bool showKeyDebug = true;
+    constexpr bool showKeyDebug = false;
 }
